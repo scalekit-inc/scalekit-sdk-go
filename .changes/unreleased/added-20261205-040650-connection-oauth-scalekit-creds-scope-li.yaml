@@ -1,0 +1,17 @@
+kind: added
+body: "The OAuth settings of an `OAUTH` connection returned by `client.Connection().GetConnection(ctx,\
+  \ organizationId, id)` and `client.Connection().CreateConnection(ctx, organizationId,\
+  \ connection)` (`GetConnection().GetOauthConfig()`) now include the scope limits\
+  \ that apply while Scalekit credentials are in use. `GetScalekitCredsScopeLimited()`\
+  \ is `true` when the connector has such limits, and `GetScalekitCredsAllowedScopes()`\
+  \ and `GetScalekitCredsAllowedOptionalScopes()` list the scopes and optional scopes\
+  \ allowed with Scalekit credentials. The server sets these read-only fields. [Reference](https://github.com/scalekit-inc/scalekit-sdk-go/blob/v2.10.0/REFERENCE.md#connections)\n\
+  \n```go\nresp, err := client.Connection().GetConnection(ctx, \"org_123\", \"conn_123\"\
+  )\nif err != nil {\n\treturn err\n}\noauth := resp.GetConnection().GetOauthConfig()\n\
+  if oauth.GetScalekitCredsScopeLimited() {\n\tfmt.Println(oauth.GetScalekitCredsAllowedScopes())\n\
+  }\n```\n"
+time: '2026-12-05T04:06:50.193585+00:00'
+custom:
+  Breaking: 'No'
+  Ticket: SK-3720
+  Migration: ''
