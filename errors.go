@@ -45,6 +45,10 @@ var (
 	// ErrOrganizationIdRequired is returned when an organizationId argument is required but was empty.
 	ErrOrganizationIdRequired = errors.New("organizationId is required")
 
+	// ErrQueryRequired is returned when a search method is called with an
+	// empty query.
+	ErrQueryRequired = errors.New("query is required")
+
 	// ErrSecretIdRequired is returned when a secretId argument is required but was empty.
 	ErrSecretIdRequired = errors.New("secretId is required")
 

@@ -4327,6 +4327,171 @@ _ = users.Users
 </dl>
 </details>
 
+<details><summary><code>client.User().<a href="https://github.com/scalekit-inc/scalekit-sdk-go/blob/main/users.go">SearchUsers</a>(ctx, query, options) -> (*SearchUsersResponse, error)</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Searches the users of the environment, newest first. A search with no match returns an empty `Users` list and `TotalSize` 0, not an error. Server errors are returned as `*connect.Error` (for example `connect.CodeInvalidArgument` for a query outside 3 to 100 characters, a page size above 30, or a malformed page token).
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```go
+resp, err := client.User().SearchUsers(ctx, "example.com", &scalekit.SearchUsersOptions{
+  PageSize: 10,
+})
+if err != nil {
+  // handle
+}
+for _, u := range resp.GetUsers() {
+  fmt.Println(u.GetId(), u.GetEmail())
+}
+// Next page: pass resp.GetNextPageToken() as PageToken with the same query.
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**ctx:** `context.Context`
+
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**query:** `string` - Required (empty returns `ErrQueryRequired`). The server accepts 3 to 100 characters and returns `InvalidArgument` otherwise. A complete user ID (`usr_...`) matches only that user; any other value matches users whose external ID equals it exactly (case-sensitive) or whose email contains it (case-insensitive)
+
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**options:** `*SearchUsersOptions` - Pass `nil` for the first page with the server default page size
+- `PageSize int` - Optional: users per page. `0` uses the server default (10); the server accepts at most 30. Negative values, or values above the `uint32` range, return `ErrInvalidPageSize` before any request
+- `PageToken string` - Optional: `NextPageToken` or `PrevPageToken` from a previous response to the same search
+
+</dd>
+</dl>
+</dd>
+</dl>
+
+</dd>
+</dl>
+</details>
+
+<details><summary><code>client.User().<a href="https://github.com/scalekit-inc/scalekit-sdk-go/blob/main/users.go">SearchOrganizationUsers</a>(ctx, organizationID, query, options) -> (*SearchOrganizationUsersResponse, error)</code></summary>
+<dl>
+<dd>
+
+#### 📝 Description
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+Searches the members of one organization, newest first, with the same matching rules as `SearchUsers`. An organization that does not exist returns an empty `Users` list, not a `NotFound` error. A malformed organization ID returns a `*connect.Error` with `connect.CodeInvalidArgument`.
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### 🔌 Usage
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+```go
+resp, err := client.User().SearchOrganizationUsers(ctx, "org_123", "jane", nil)
+if err != nil {
+  // handle
+}
+for _, u := range resp.GetUsers() {
+  fmt.Println(u.GetId(), u.GetEmail())
+}
+```
+</dd>
+</dl>
+</dd>
+</dl>
+
+#### ⚙️ Parameters
+
+<dl>
+<dd>
+
+<dl>
+<dd>
+
+**ctx:** `context.Context`
+
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**organizationID:** `string` - Required (empty returns `ErrOrganizationIdRequired`). The organization whose members are searched
+
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**query:** `string` - Required (empty returns `ErrQueryRequired`). The server accepts 3 to 100 characters and returns `InvalidArgument` otherwise. A complete user ID (`usr_...`) matches only that user; any other value matches users whose external ID equals it exactly (case-sensitive) or whose email contains it (case-insensitive)
+
+</dd>
+</dl>
+
+<dl>
+<dd>
+
+**options:** `*SearchUsersOptions` - Pass `nil` for the first page with the server default page size
+- `PageSize int` - Optional: users per page. `0` uses the server default (10); the server accepts at most 30. Negative values, or values above the `uint32` range, return `ErrInvalidPageSize` before any request
+- `PageToken string` - Optional: `NextPageToken` or `PrevPageToken` from a previous response to the same search
+
+</dd>
+</dl>
+</dd>
+</dl>
+
+</dd>
+</dl>
+</details>
+
 <details><summary><code>client.User().<a href="https://github.com/scalekit-inc/scalekit-sdk-go/blob/main/users.go">GetUser</a>(ctx, userId) -> (*GetUserResponse, error)</code></summary>
 <dl>
 <dd>

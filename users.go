@@ -2,6 +2,7 @@ package scalekit
 
 import (
 	"context"
+	"math"
 
 	usersv1 "github.com/scalekit-inc/scalekit-sdk-go/v2/pkg/grpc/scalekit/v1/users"
 	"github.com/scalekit-inc/scalekit-sdk-go/v2/pkg/grpc/scalekit/v1/users/usersconnect"
@@ -18,6 +19,10 @@ type (
 	UpdateMembershipResponse        = usersv1.UpdateMembershipResponse
 	ListUserRolesResponse           = usersv1.ListUserRolesResponse
 	ListUserPermissionsResponse     = usersv1.ListUserPermissionsResponse
+	// SearchUsersResponse is the response of UserService.SearchUsers.
+	SearchUsersResponse = usersv1.SearchUsersResponse
+	// SearchOrganizationUsersResponse is the response of UserService.SearchOrganizationUsers.
+	SearchOrganizationUsersResponse = usersv1.SearchOrganizationUsersResponse
 )
 
 // ListUsersOptions represents optional parameters for listing users
@@ -26,6 +31,26 @@ type ListUsersOptions struct {
 	PageToken string
 }
 
+// SearchUsersOptions holds the optional parameters of SearchUsers and
+// SearchOrganizationUsers. A nil *SearchUsersOptions and the zero value both
+// mean "first page, server default page size".
+type SearchUsersOptions struct {
+	// PageSize is the maximum number of users to return. Zero uses the server
+	// default (10). The server accepts at most 30 and rejects larger values
+	// with an InvalidArgument error. Negative values, and values above the
+	// uint32 range of the wire type, return ErrInvalidPageSize before any
+	// request is sent.
+	PageSize int
+	// PageToken is the NextPageToken or PrevPageToken of a previous response
+	// to the same search. Empty requests the first page.
+	PageToken string
+}
+
+// UserService manages users and their organization memberships.
+//
+// UserService is exported for consumption and for mocking via embedding;
+// methods may be added to it in minor releases, so implementations outside
+// this module should embed the interface rather than implement every method.
 type UserService interface {
 	CreateUserAndMembership(ctx context.Context, organizationId string, user *usersv1.CreateUser, sendInvitationEmail bool) (*CreateUserAndMembershipResponse, error)
 	UpdateUser(ctx context.Context, userId string, updateUser *usersv1.UpdateUser) (*UpdateUserResponse, error)
@@ -45,7 +70,35 @@ type UserService interface {
 	ResendInvite(ctx context.Context, organizationId string, userId string) (*usersv1.ResendInviteResponse, error)
 	ListUserRoles(ctx context.Context, organizationId string, userId string) (*ListUserRolesResponse, error)
 	ListUserPermissions(ctx context.Context, organizationId string, userId string) (*ListUserPermissionsResponse, error)
+
+	// SearchUsers searches the users of the environment, newest first.
+	//
+	// When query is a complete user ID (usr_...), only that user matches.
+	// Otherwise a user matches when its external ID equals query exactly
+	// (case-sensitive) or its email contains query (case-insensitive).
+	// A search with no match returns an empty Users list, not an error.
+	//
+	// query is required: an empty query returns ErrQueryRequired before any
+	// request is sent. The server requires 3 to 100 characters and returns a
+	// *connect.Error with connect.CodeInvalidArgument otherwise. options may
+	// be nil; see SearchUsersOptions for paging.
+	SearchUsers(ctx context.Context, query string, options *SearchUsersOptions) (*SearchUsersResponse, error)
+
+	// SearchOrganizationUsers searches the members of one organization,
+	// newest first, with the same matching rules as SearchUsers.
+	//
+	// organizationID and query are required: an empty organizationID returns
+	// ErrOrganizationIdRequired and an empty query returns ErrQueryRequired,
+	// both before any request is sent. A malformed organization ID or a query
+	// outside 3 to 100 characters returns a *connect.Error with
+	// connect.CodeInvalidArgument. An organization that does not exist
+	// returns an empty Users list, not a NotFound error. options may be nil;
+	// see SearchUsersOptions for paging.
+	SearchOrganizationUsers(ctx context.Context, organizationID string, query string, options *SearchUsersOptions) (*SearchOrganizationUsersResponse, error)
 }
+
+// Compile-time check that userService implements UserService.
+var _ UserService = (*userService)(nil)
 
 type userService struct {
 	coreClient *coreClient
@@ -318,4 +371,65 @@ func (u *userService) ListUserPermissions(ctx context.Context, organizationId st
 			UserId:         userId,
 		},
 	).exec(ctx)
+}
+
+// SearchUsers searches the users of the environment. See UserService.SearchUsers.
+func (u *userService) SearchUsers(ctx context.Context, query string, options *SearchUsersOptions) (*SearchUsersResponse, error) {
+	if query == "" {
+		return nil, ErrQueryRequired
+	}
+	request := &usersv1.SearchUsersRequest{Query: query}
+	if options != nil {
+		pageSize, err := wirePageSize(options.PageSize)
+		if err != nil {
+			return nil, err
+		}
+		request.PageSize = pageSize
+		request.PageToken = options.PageToken
+	}
+
+	return newConnectExecuter(
+		u.coreClient,
+		u.client.SearchUsers,
+		request,
+	).exec(ctx)
+}
+
+// SearchOrganizationUsers searches the members of an organization. See
+// UserService.SearchOrganizationUsers.
+func (u *userService) SearchOrganizationUsers(ctx context.Context, organizationID string, query string, options *SearchUsersOptions) (*SearchOrganizationUsersResponse, error) {
+	if organizationID == "" {
+		return nil, ErrOrganizationIdRequired
+	}
+	if query == "" {
+		return nil, ErrQueryRequired
+	}
+	request := &usersv1.SearchOrganizationUsersRequest{
+		OrganizationId: organizationID,
+		Query:          query,
+	}
+	if options != nil {
+		pageSize, err := wirePageSize(options.PageSize)
+		if err != nil {
+			return nil, err
+		}
+		request.PageSize = pageSize
+		request.PageToken = options.PageToken
+	}
+
+	return newConnectExecuter(
+		u.coreClient,
+		u.client.SearchOrganizationUsers,
+		request,
+	).exec(ctx)
+}
+
+// wirePageSize converts an SDK page size to the uint32 the API carries,
+// returning ErrInvalidPageSize when the value is negative or does not fit.
+// Upper limits below the uint32 range are left to the server.
+func wirePageSize(pageSize int) (uint32, error) {
+	if pageSize < 0 || uint64(pageSize) > math.MaxUint32 {
+		return 0, ErrInvalidPageSize
+	}
+	return uint32(pageSize), nil
 }

@@ -1,0 +1,20 @@
+kind: added
+body: |
+  `client.User().SearchUsers(ctx, query, options)` searches the users of the environment, and `client.User().SearchOrganizationUsers(ctx, organizationID, query, options)` searches the members of one organization. A user matches when `query` is its user ID, equals its external ID, or appears in its email (case-insensitive); no match, or an organization that does not exist, returns an empty `Users` list. Both page with `*scalekit.SearchUsersOptions{PageSize, PageToken}` and return `scalekit.ErrQueryRequired` for an empty query. Test doubles that implement `UserService` directly need the two new methods, or can embed the interface. [Reference](https://github.com/scalekit-inc/scalekit-sdk-go/blob/v2.10.0/REFERENCE.md#users)
+
+  ```go
+  resp, err := client.User().SearchOrganizationUsers(ctx, "org_123", "jane@", &scalekit.SearchUsersOptions{
+  	PageSize: 10,
+  })
+  if err != nil {
+  	return err
+  }
+  for _, user := range resp.GetUsers() {
+  	fmt.Println(user.GetId(), user.GetEmail())
+  }
+  ```
+time: '2026-12-05T03:49:36.906923+00:00'
+custom:
+  Breaking: 'No'
+  Ticket: SK-3720
+  Migration: ''
