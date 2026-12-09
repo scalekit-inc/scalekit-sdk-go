@@ -3,7 +3,6 @@ package scalekit
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,8 +47,16 @@ type coreClient struct {
 	accessToken atomic.Pointer[string]
 	authGroup   singleflight.Group
 
-	jwksGroup     singleflight.Group
-	jsonWebKeySet atomic.Pointer[jose.JSONWebKeySet]
+	// jwksGroup collapses concurrent key-set fetches into one request; jwks
+	// holds the cached key set, lastJwksAttempt the start time of the last
+	// fetch (for the refetch cooldown) and jwksRefreshing whether a caller is
+	// running the scheduled refresh.
+	jwksGroup       singleflight.Group
+	jwks            atomic.Pointer[jwksSnapshot]
+	lastJwksAttempt atomic.Pointer[time.Time]
+	jwksRefreshing  atomic.Bool
+	// clock returns the current time; nil means time.Now. Tests replace it.
+	clock func() time.Time
 
 	httpClient *http.Client
 }
@@ -173,51 +180,17 @@ func (c *coreClient) authenticate(ctx context.Context, requestData url.Values) (
 	return &responseData, nil
 }
 
+// GetJwks returns a copy of the environment's signing key set. The set is
+// cached for 10 minutes; after that the next call fetches it again while
+// concurrent calls get the cached set. If that fetch fails, or yields no usable
+// key, the cached set keeps being returned and the fetch is retried after a
+// 30-second cooldown. Only with no cached set is a fetch error returned.
 func (c *coreClient) GetJwks(ctx context.Context) (*jose.JSONWebKeySet, error) {
-	if cached := c.jsonWebKeySet.Load(); cached != nil {
-		return copyJSONWebKeySet(cached), nil
-	}
-	v, err, _ := c.jwksGroup.Do("jwks", func() (any, error) {
-		if cached := c.jsonWebKeySet.Load(); cached != nil {
-			return copyJSONWebKeySet(cached), nil
-		}
-		// Use WithoutCancel so one caller's context cancellation does not fail all waiters.
-		request, err := http.NewRequestWithContext(context.WithoutCancel(ctx),
-			http.MethodGet,
-			fmt.Sprintf("%s/%s", c.envUrl, jwksEndpoint),
-			nil,
-		)
-		if err != nil {
-			return nil, err
-		}
-		response, err := c.httpClient.Do(request)
-		if err != nil {
-			return nil, err
-		}
-		// Close errors are intentionally ignored; the response body is fully consumed or discarded below.
-		defer func() { _ = response.Body.Close() }()
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return nil, httpErrorFromResponse(response, "failed to fetch JWKS")
-		}
-		var responseData jose.JSONWebKeySet
-		err = json.NewDecoder(response.Body).Decode(&responseData)
-		if err != nil {
-			return nil, err
-		}
-		if len(responseData.Keys) == 0 {
-			return nil, ErrJwksEmptyKeySet
-		}
-		c.jsonWebKeySet.Store(&responseData)
-		return copyJSONWebKeySet(&responseData), nil
-	})
+	snap, err := c.currentJwks(ctx)
 	if err != nil {
 		return nil, err
 	}
-	jwks, ok := v.(*jose.JSONWebKeySet)
-	if !ok {
-		return nil, errors.New("internal: unexpected JWKS result type")
-	}
-	return jwks, nil
+	return copyJSONWebKeySet(snap.set), nil
 }
 
 // copyJSONWebKeySet returns a shallow copy of the key set so callers cannot mutate the internal cache (e.g. the Keys slice).

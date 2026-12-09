@@ -1,0 +1,8 @@
+kind: fixed
+body: |
+  `client.ValidateToken(ctx, token)`, `ValidateAccessToken`, `ValidateTokenWithOptions`, `GetAccessTokenClaims`, `GetIdpInitiatedLoginClaims` and `AuthenticateWithCode` now pick up a rotated signing key without an app restart, and stop accepting a key the environment no longer publishes at the next successful refresh. Keys are cached for 10 minutes and refetched once (at most every 30 seconds) for an unknown key ID; unusable keys are skipped, and while the keys endpoint is unreachable the cached keys stay in use. A still-unknown key fails with `jose.ErrJWKSKidNotFound` as before; the package-level `scalekit.ValidateToken[T]` does not refetch.
+time: '2026-12-09T12:00:00.000000+00:00'
+custom:
+  Breaking: 'No'
+  Ticket: SK-3798
+  Migration: ''
