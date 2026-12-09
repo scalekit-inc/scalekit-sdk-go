@@ -1,6 +1,6 @@
 kind: fixed
 body: |
-  Token validation such as `client.ValidateAccessToken(ctx, accessToken)` and `client.ValidateToken(ctx, token)` no longer needs an app restart after a signing key rotation: keys refresh every 10 minutes and on an unknown key ID (at most every 30 seconds), and removed keys stop being trusted. If a refresh fails, the cached keys stay in use. The package-level `ValidateToken[T]` does not refetch. [Reference](https://github.com/scalekit-inc/scalekit-sdk-go/blob/main/REFERENCE.md)
+  `client.ValidateToken(ctx, token)`, `ValidateAccessToken`, `ValidateTokenWithOptions`, `GetAccessTokenClaims`, `GetIdpInitiatedLoginClaims` and `AuthenticateWithCode` now pick up a rotated signing key without an app restart, and stop accepting a key the environment no longer publishes at the next successful refresh. Keys are cached for 10 minutes and refetched once (at most every 30 seconds) for an unknown key ID; unusable keys are skipped, and while the keys endpoint is unreachable the cached keys stay in use. A still-unknown key fails with `jose.ErrJWKSKidNotFound` as before; the package-level `scalekit.ValidateToken[T]` does not refetch.
 time: '2026-12-09T12:00:00.000000+00:00'
 custom:
   Breaking: 'No'

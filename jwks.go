@@ -58,8 +58,9 @@ func (c *coreClient) jwksFetchAllowed(now time.Time) bool {
 // With no cached set, every caller waits for the shared fetch and a failure is
 // returned, as before key refresh existed. With a cached set, only the caller
 // that starts the scheduled refresh waits for it, and only until its ctx is
-// done; every other caller gets the cached set at once. A failed refresh keeps serving the cached set, and the
-// fetch is retried once the cooldown has passed.
+// done; every other caller gets the cached set at once. A failed refresh keeps
+// serving the cached set, and the fetch is retried once the cooldown has
+// passed.
 func (c *coreClient) currentJwks(ctx context.Context) (*jwksSnapshot, error) {
 	snap := c.jwks.Load()
 	if snap == nil {
