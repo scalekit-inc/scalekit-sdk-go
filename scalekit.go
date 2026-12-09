@@ -444,7 +444,7 @@ func (s *scalekitClient) AuthenticateWithCode(
 	if authResp.IdToken == "" {
 		return nil, ErrAuthenticationResponseMissingIdToken
 	}
-	claims, err := ValidateToken[IdTokenClaims](ctx, authResp.IdToken, s.coreClient.GetJwks)
+	claims, err := validateTokenWithRefresh[IdTokenClaims](ctx, authResp.IdToken, s.coreClient)
 	if err != nil {
 		return nil, err
 	}
@@ -459,15 +459,15 @@ func (s *scalekitClient) AuthenticateWithCode(
 }
 
 func (s *scalekitClient) GetIdpInitiatedLoginClaims(ctx context.Context, idpInitiateLoginToken string) (*IdpInitiatedLoginClaims, error) {
-	return ValidateToken[IdpInitiatedLoginClaims](ctx, idpInitiateLoginToken, s.coreClient.GetJwks)
+	return validateTokenWithRefresh[IdpInitiatedLoginClaims](ctx, idpInitiateLoginToken, s.coreClient)
 }
 
 func (s *scalekitClient) GetAccessTokenClaims(ctx context.Context, accessToken string) (*AccessTokenClaims, error) {
-	return ValidateToken[AccessTokenClaims](ctx, accessToken, s.coreClient.GetJwks)
+	return validateTokenWithRefresh[AccessTokenClaims](ctx, accessToken, s.coreClient)
 }
 
 func (s *scalekitClient) ValidateAccessToken(ctx context.Context, accessToken string) (bool, error) {
-	_, err := ValidateToken[AccessTokenClaims](ctx, accessToken, s.coreClient.GetJwks)
+	_, err := validateTokenWithRefresh[AccessTokenClaims](ctx, accessToken, s.coreClient)
 	if err != nil {
 		return false, err
 	}
@@ -477,7 +477,7 @@ func (s *scalekitClient) ValidateAccessToken(ctx context.Context, accessToken st
 // ValidateTokenWithOptions validates a signed JWT (access token or ID token)
 // and enforces optional checks such as audience and scope validation.
 func (s *scalekitClient) ValidateTokenWithOptions(ctx context.Context, token string, options *ValidateTokenOptions) (bool, error) {
-	claims, err := ValidateToken[TokenClaims](ctx, token, s.coreClient.GetJwks)
+	claims, err := validateTokenWithRefresh[TokenClaims](ctx, token, s.coreClient)
 	if err != nil {
 		return false, err
 	}
@@ -617,7 +617,12 @@ func verifyTimestamp(timestampStr string) (*time.Time, error) {
 // ValidateToken verifies a JWT's signature using keys from jwksFn, unmarshals the claims
 // into T, and checks that the token has a valid, non-expired exp claim.
 // Returns ErrTokenRequired if token is empty, ErrMissingExpClaim if exp is absent,
-// or ErrTokenExpired if it is in the past.
+// or ErrTokenExpired if it is in the past. A token whose key ID is not in the key set
+// fails with jose.ErrJWKSKidNotFound.
+//
+// jwksFn is called once per validation and owns any caching: unlike the Scalekit
+// client's validation methods, ValidateToken does not fetch the key set again when a
+// token names an unknown key ID.
 func ValidateToken[T interface{}](ctx context.Context, token string, jwksFn func(context.Context) (*jose.JSONWebKeySet, error)) (*T, error) {
 	if token == "" {
 		// Join ErrTokenRequired with ErrTokenValidationFailed so callers can rely on either
@@ -627,7 +632,6 @@ func ValidateToken[T interface{}](ctx context.Context, token string, jwksFn func
 	if jwksFn == nil {
 		return nil, ErrJwksFunctionRequired
 	}
-	var claims T
 	keySet, err := jwksFn(ctx)
 	if err != nil {
 		return nil, err
@@ -636,6 +640,13 @@ func ValidateToken[T interface{}](ctx context.Context, token string, jwksFn func
 	if err != nil {
 		return nil, err
 	}
+	return verifyAndDecodeClaims[T](jws, keySet)
+}
+
+// verifyAndDecodeClaims verifies jws against keySet, unmarshals the claims into T
+// and checks that the token has a valid, non-expired exp claim.
+func verifyAndDecodeClaims[T any](jws *jose.JSONWebSignature, keySet *jose.JSONWebKeySet) (*T, error) {
+	var claims T
 	jwt, err := jws.Verify(keySet)
 	if err != nil {
 		return nil, err
@@ -768,7 +779,7 @@ func (s *scalekitClient) GetClientAccessToken(ctx context.Context) (string, erro
 }
 
 func (s *scalekitClient) ValidateToken(ctx context.Context, token string) (Claims, error) {
-	claims, err := ValidateToken[Claims](ctx, token, s.coreClient.GetJwks)
+	claims, err := validateTokenWithRefresh[Claims](ctx, token, s.coreClient)
 	if err != nil {
 		return nil, err
 	}
