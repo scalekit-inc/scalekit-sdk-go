@@ -57,8 +57,8 @@ func (c *coreClient) jwksFetchAllowed(now time.Time) bool {
 //
 // With no cached set, every caller waits for the shared fetch and a failure is
 // returned, as before key refresh existed. With a cached set, only the caller
-// that starts the scheduled refresh waits for it; every other caller gets the
-// cached set at once. A failed refresh keeps serving the cached set, and the
+// that starts the scheduled refresh waits for it, and only until its ctx is
+// done; every other caller gets the cached set at once. A failed refresh keeps serving the cached set, and the
 // fetch is retried once the cooldown has passed.
 func (c *coreClient) currentJwks(ctx context.Context) (*jwksSnapshot, error) {
 	snap := c.jwks.Load()
@@ -69,16 +69,21 @@ func (c *coreClient) currentJwks(ctx context.Context) (*jwksSnapshot, error) {
 	if now.Sub(snap.fetchedAt) < jwksCacheTTL || !c.jwksFetchAllowed(now) {
 		return snap, nil
 	}
+	// The cooldown is the main gate: once a fetch has started, it turns other
+	// callers away for 30 seconds. The flag closes the window between this
+	// cooldown check and the fetch recording its start, so that only one
+	// caller starts (and waits for) the scheduled refresh.
 	if !c.jwksRefreshing.CompareAndSwap(false, true) {
-		// Another caller is running the scheduled refresh.
 		return snap, nil
 	}
 	defer c.jwksRefreshing.Store(false)
-	fresh, err := c.fetchJwksShared(ctx, snap, false)
+	fresh, err := c.fetchJwksShared(ctx, snap, true)
 	if err != nil {
 		// Intentional fallback: the keys were valid when fetched, and failing
 		// every validation while the endpoint is unreachable would break
 		// callers that work today. The fetch is retried after the cooldown.
+		// This also covers the starter's ctx ending first: the shared fetch
+		// carries on and stores its result for later callers.
 		return snap, nil
 	}
 	return fresh, nil

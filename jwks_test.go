@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -105,7 +106,7 @@ type jwksServer struct {
 	status  int
 	hits    atomic.Int32
 	hitCh   chan struct{}
-	delay   time.Duration
+	gate    chan struct{}
 	rawBody string
 	idToken string
 }
@@ -131,10 +132,10 @@ func newJwksServer(t *testing.T, keys ...any) *jwksServer {
 		default:
 		}
 		s.mu.Lock()
-		keys, status, delay, raw := s.keys, s.status, s.delay, s.rawBody
+		keys, status, gate, raw := s.keys, s.status, s.gate, s.rawBody
 		s.mu.Unlock()
-		if delay > 0 {
-			time.Sleep(delay)
+		if gate != nil {
+			<-gate
 		}
 		if status != http.StatusOK {
 			http.Error(w, "unavailable", status)
@@ -162,10 +163,39 @@ func (s *jwksServer) setStatus(status int) {
 	s.status = status
 }
 
-func (s *jwksServer) setDelay(d time.Duration) {
+// holdRequests makes JWKS requests block, after they are counted and
+// signalled on hitCh, until the returned release function is called. released
+// reports whether release has been called. Release also runs at cleanup.
+func (s *jwksServer) holdRequests(t *testing.T) (release func(), released func() bool) {
+	t.Helper()
+	gate := make(chan struct{})
+	var done atomic.Bool
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			done.Store(true)
+			close(gate)
+		})
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.delay = d
+	s.gate = gate
+	s.mu.Unlock()
+	t.Cleanup(release)
+	return release, done.Load
+}
+
+// await returns the value from ch, failing the test if it takes longer than
+// 5 seconds, which only happens when a caller waits on a held request.
+func await[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
 }
 
 func (s *jwksServer) setIDToken(token string) {
@@ -263,8 +293,9 @@ func TestJwksConcurrentRefetchesCollapse(t *testing.T) {
 	c, clock := newTestCoreClient(t, srv)
 	require.NoError(t, validate(c, k1.sign(t, jose.RS256)))
 
+	srv.waitForHit(t)
 	srv.setKeys(k2.publicJWK())
-	srv.setDelay(50 * time.Millisecond)
+	release, _ := srv.holdRequests(t)
 	clock.Advance(jwksRefetchCooldown)
 
 	token := k2.sign(t, jose.RS256)
@@ -277,6 +308,8 @@ func TestJwksConcurrentRefetchesCollapse(t *testing.T) {
 			errs[i] = validate(c, token)
 		}()
 	}
+	srv.waitForHit(t)
+	release()
 	wg.Wait()
 	for _, err := range errs {
 		assert.NoError(t, err)
@@ -287,7 +320,7 @@ func TestJwksConcurrentRefetchesCollapse(t *testing.T) {
 func TestJwksConcurrentFirstFetchCollapses(t *testing.T) {
 	k1 := newTestSigningKey(t, 0, "key_1")
 	srv := newJwksServer(t, k1.publicJWK())
-	srv.setDelay(50 * time.Millisecond)
+	release, _ := srv.holdRequests(t)
 	c, _ := newTestCoreClient(t, srv)
 
 	token := k1.sign(t, jose.RS256)
@@ -299,6 +332,8 @@ func TestJwksConcurrentFirstFetchCollapses(t *testing.T) {
 			assert.NoError(t, validate(c, token))
 		}()
 	}
+	srv.waitForHit(t)
+	release()
 	wg.Wait()
 	assert.EqualValues(t, 1, srv.hits.Load())
 }
@@ -534,34 +569,70 @@ func TestJwksStaleCallersDoNotWaitForScheduledRefresh(t *testing.T) {
 	require.NoError(t, validate(c, token))
 	srv.waitForHit(t)
 
-	const delay = 500 * time.Millisecond
-	srv.setDelay(delay)
+	release, released := srv.holdRequests(t)
 	clock.Advance(jwksCacheTTL)
 
-	const callers = 20
+	starter := make(chan error, 1)
+	go func() { starter <- validate(c, token) }()
+	srv.waitForHit(t)
+
+	// The refresh is held open: every other caller must return without it.
+	const others = 19
 	var wg sync.WaitGroup
-	var fast atomic.Int32
-	errs := make([]error, callers)
-	for i := range callers {
+	errs := make([]error, others)
+	for i := range others {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			start := time.Now()
 			errs[i] = validate(c, token)
-			if time.Since(start) < delay/2 {
-				fast.Add(1)
-			}
 		}()
 	}
-	wg.Wait()
+	allDone := make(chan struct{})
+	go func() { wg.Wait(); close(allDone) }()
+	await(t, allDone, "callers holding a stale set")
+	assert.False(t, released(), "the other callers returned while the refresh was still in flight")
 	for _, err := range errs {
 		assert.NoError(t, err)
 	}
+
+	release()
+	assert.NoError(t, await(t, starter, "the caller that started the refresh"))
 	assert.EqualValues(t, 2, srv.hits.Load(), "one scheduled refresh for all concurrent callers")
-	assert.GreaterOrEqual(t, fast.Load(), int32(callers-1), "only the caller that starts the refresh waits for it")
 }
 
-func TestJwksForcedRefetchHonoursCallerDeadline(t *testing.T) {
+func TestJwksScheduledRefreshStarterHonoursContext(t *testing.T) {
+	k1 := newTestSigningKey(t, 0, "key_1")
+	k2 := newTestSigningKey(t, 1, "key_2")
+	srv := newJwksServer(t, k1.publicJWK())
+	c, clock := newTestCoreClient(t, srv)
+	token := k1.sign(t, jose.RS256)
+	require.NoError(t, validate(c, token))
+	srv.waitForHit(t)
+
+	srv.setKeys(k2.publicJWK())
+	release, released := srv.holdRequests(t)
+	clock.Advance(jwksCacheTTL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	starter := make(chan error, 1)
+	go func() { starter <- validateCtx(ctx, c, token) }()
+	srv.waitForHit(t)
+	cancel()
+	assert.NoError(t, await(t, starter, "the cancelled starter"), "a starter whose context ends uses the cached set")
+	assert.False(t, released())
+
+	release()
+	// The shared fetch still completes and replaces the set.
+	require.Eventually(t, func() bool {
+		snap := c.jwks.Load()
+		return snap != nil && len(snap.set.Key("key_2")) == 1
+	}, 5*time.Second, time.Millisecond)
+	assert.ErrorIs(t, validate(c, token), jose.ErrJWKSKidNotFound)
+	assert.NoError(t, validate(c, k2.sign(t, jose.RS256)))
+	assert.EqualValues(t, 2, srv.hits.Load())
+}
+
+func TestJwksForcedRefetchHonoursCallerContext(t *testing.T) {
 	k1 := newTestSigningKey(t, 0, "key_1")
 	k2 := newTestSigningKey(t, 1, "key_2")
 	srv := newJwksServer(t, k1.publicJWK())
@@ -569,9 +640,8 @@ func TestJwksForcedRefetchHonoursCallerDeadline(t *testing.T) {
 	require.NoError(t, validate(c, k1.sign(t, jose.RS256)))
 	srv.waitForHit(t)
 
-	const delay = 500 * time.Millisecond
 	srv.setKeys(k1.publicJWK(), k2.publicJWK())
-	srv.setDelay(delay)
+	release, released := srv.holdRequests(t)
 	clock.Advance(jwksRefetchCooldown)
 	token := k2.sign(t, jose.RS256)
 
@@ -579,15 +649,17 @@ func TestJwksForcedRefetchHonoursCallerDeadline(t *testing.T) {
 	go func() { patient <- validate(c, token) }()
 	srv.waitForHit(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	err := validateCtx(ctx, c, token)
-	assert.Less(t, time.Since(start), delay/2, "a caller with a short deadline stops waiting")
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	ctx, cancel := context.WithCancel(context.Background())
+	impatient := make(chan error, 1)
+	go func() { impatient <- validateCtx(ctx, c, token) }()
+	cancel()
+	err := await(t, impatient, "the cancelled caller")
+	assert.False(t, released(), "the cancelled caller returned while the fetch was still in flight")
+	assert.ErrorIs(t, err, context.Canceled)
 	assert.ErrorIs(t, err, jose.ErrJWKSKidNotFound)
 
-	assert.NoError(t, <-patient, "the shared fetch completes for the other callers")
+	release()
+	assert.NoError(t, await(t, patient, "the patient caller"), "the shared fetch completes for the other callers")
 	assert.EqualValues(t, 2, srv.hits.Load())
 	assert.NoError(t, validate(c, token))
 }
@@ -624,15 +696,26 @@ func TestJwksScheduledRefreshAndForcedRefetchShareOneRequest(t *testing.T) {
 	srv.waitForHit(t)
 
 	srv.setKeys(k1.publicJWK(), k2.publicJWK())
-	srv.setDelay(300 * time.Millisecond)
+	release, _ := srv.holdRequests(t)
 	clock.Advance(jwksCacheTTL)
 
 	scheduled := make(chan error, 1)
 	go func() { scheduled <- validate(c, k1.sign(t, jose.RS256)) }()
 	srv.waitForHit(t)
 
-	assert.NoError(t, validate(c, k2.sign(t, jose.RS256)), "the forced refetch joins the scheduled refresh")
-	assert.NoError(t, <-scheduled)
+	forced := make(chan error, 1)
+	go func() { forced <- validate(c, k2.sign(t, jose.RS256)) }()
+	// The new key can only be known once the held fetch completes, so a
+	// forced caller that returns now did not join it. Giving it a moment to
+	// reach the shared fetch only adds coverage; it cannot cause a failure.
+	select {
+	case err := <-forced:
+		t.Fatalf("forced refetch returned before the shared fetch completed: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	assert.NoError(t, await(t, forced, "the forced refetch"), "the forced refetch joins the scheduled refresh")
+	assert.NoError(t, await(t, scheduled, "the scheduled refresh"))
 	assert.EqualValues(t, 2, srv.hits.Load())
 }
 
@@ -715,4 +798,25 @@ func TestClientValidationMethodsRefetchRotatedKeys(t *testing.T) {
 			assert.ErrorIs(t, tt.call(ctx, client, srv, k1.sign(t, jose.RS256)), jose.ErrJWKSKidNotFound, "dropped key is revoked")
 		})
 	}
+}
+
+func TestJwksResponseBodyIsCapped(t *testing.T) {
+	k1 := newTestSigningKey(t, 0, "key_1")
+	keyJSON, err := json.Marshal(k1.publicJWK())
+	require.NoError(t, err)
+	// Valid JSON that is only too large: without the cap it would parse.
+	oversized := `{"keys":[` + string(keyJSON) + `]` + strings.Repeat(" ", maxJwksBodyBytes) + `}`
+
+	srv := newJwksServer(t, k1.publicJWK())
+	srv.setRawBody(oversized)
+	c, clock := newTestCoreClient(t, srv)
+	token := k1.sign(t, jose.RS256)
+	assert.Error(t, validate(c, token), "an oversized first response is an error")
+
+	srv.setRawBody("")
+	require.NoError(t, validate(c, token))
+	srv.setRawBody(oversized)
+	clock.Advance(jwksCacheTTL)
+	assert.NoError(t, validate(c, token), "an oversized refresh keeps the cached set")
+	assert.EqualValues(t, 3, srv.hits.Load())
 }
