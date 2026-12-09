@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -24,6 +25,9 @@ const (
 	// flood of tokens with random key IDs, or an unreachable endpoint, from
 	// turning every validation into a request.
 	jwksRefetchCooldown = 30 * time.Second
+
+	// maxJwksBodyBytes caps how much of the JWKS response is read.
+	maxJwksBodyBytes = 1 << 20
 )
 
 // jwksSnapshot is an immutable key set together with the time it was fetched.
@@ -45,23 +49,32 @@ func (c *coreClient) now() time.Time {
 // has passed.
 func (c *coreClient) jwksFetchAllowed(now time.Time) bool {
 	last := c.lastJwksAttempt.Load()
-	return last == 0 || now.UnixNano()-last >= int64(jwksRefetchCooldown)
+	return last == nil || now.Sub(*last) >= jwksRefetchCooldown
 }
 
 // currentJwks returns the cached key set, refreshing it when it is older than
-// jwksCacheTTL. With no cached set, a fetch failure is returned to the caller.
-// With a cached set, a failed refresh keeps serving the cached set and the
+// jwksCacheTTL.
+//
+// With no cached set, every caller waits for the shared fetch and a failure is
+// returned, as before key refresh existed. With a cached set, only the caller
+// that starts the scheduled refresh waits for it; every other caller gets the
+// cached set at once. A failed refresh keeps serving the cached set, and the
 // fetch is retried once the cooldown has passed.
 func (c *coreClient) currentJwks(ctx context.Context) (*jwksSnapshot, error) {
 	snap := c.jwks.Load()
 	if snap == nil {
-		return c.fetchJwksShared(ctx, nil)
+		return c.fetchJwksShared(ctx, nil, false)
 	}
 	now := c.now()
 	if now.Sub(snap.fetchedAt) < jwksCacheTTL || !c.jwksFetchAllowed(now) {
 		return snap, nil
 	}
-	fresh, err := c.fetchJwksShared(ctx, snap)
+	if !c.jwksRefreshing.CompareAndSwap(false, true) {
+		// Another caller is running the scheduled refresh.
+		return snap, nil
+	}
+	defer c.jwksRefreshing.Store(false)
+	fresh, err := c.fetchJwksShared(ctx, snap, false)
 	if err != nil {
 		// Intentional fallback: the keys were valid when fetched, and failing
 		// every validation while the endpoint is unreachable would break
@@ -73,30 +86,35 @@ func (c *coreClient) currentJwks(ctx context.Context) (*jwksSnapshot, error) {
 
 // refetchJwksForKid refreshes the key set because a token named a key ID that
 // seen does not contain. It returns seen unchanged, without a request, while
-// the cooldown is running. The cooldown is checked inside the shared fetch, so
-// a caller that arrives while a refetch is in flight waits for its result
-// instead of being turned away by the cooldown that refetch just started.
+// the cooldown is running. A caller that arrives while a fetch is in flight
+// waits for its result, but returns ctx.Err() as soon as ctx is done. The
+// cooldown is checked inside the shared fetch, so such a caller is not turned
+// away by the cooldown that fetch has just started.
 func (c *coreClient) refetchJwksForKid(ctx context.Context, seen *jwksSnapshot) (*jwksSnapshot, error) {
 	if cur := c.jwks.Load(); cur != nil && cur != seen {
 		return cur, nil
 	}
-	return c.fetchJwksShared(ctx, seen)
+	return c.fetchJwksShared(ctx, seen, true)
 }
 
 // fetchJwksShared fetches the key set and stores it. Concurrent calls share a
-// single request. seen is the snapshot the caller found wanting (nil when
-// nothing is cached); if another caller has already replaced it, or the
-// cooldown is still running, no request is made.
-func (c *coreClient) fetchJwksShared(ctx context.Context, seen *jwksSnapshot) (*jwksSnapshot, error) {
-	v, err, _ := c.jwksGroup.Do("jwks", func() (any, error) {
+// single request, which runs without the callers' cancellation so that one
+// caller giving up does not fail the others. seen is the snapshot the caller
+// found wanting (nil when nothing is cached); if another caller has already
+// replaced it, or the cooldown is still running, no request is made. A fetch
+// that fails, including one that yields no usable key, never replaces the
+// cached set. When honourCtx is true the caller stops waiting once ctx is done
+// and gets ctx.Err(); the shared fetch carries on for the others.
+func (c *coreClient) fetchJwksShared(ctx context.Context, seen *jwksSnapshot, honourCtx bool) (*jwksSnapshot, error) {
+	ch := c.jwksGroup.DoChan("jwks", func() (any, error) {
 		if cur := c.jwks.Load(); cur != nil && cur != seen {
 			return cur, nil
 		}
 		if seen != nil && !c.jwksFetchAllowed(c.now()) {
 			return seen, nil
 		}
-		c.lastJwksAttempt.Store(c.now().UnixNano())
-		// Use WithoutCancel so one caller's context cancellation does not fail all waiters.
+		started := c.now()
+		c.lastJwksAttempt.Store(&started)
 		set, err := c.fetchJwks(context.WithoutCancel(ctx))
 		if err != nil {
 			return nil, err
@@ -105,10 +123,20 @@ func (c *coreClient) fetchJwksShared(ctx context.Context, seen *jwksSnapshot) (*
 		c.jwks.Store(snap)
 		return snap, nil
 	})
-	if err != nil {
-		return nil, err
+	var res singleflight.Result
+	if honourCtx {
+		select {
+		case res = <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		res = <-ch
 	}
-	snap, ok := v.(*jwksSnapshot)
+	if res.Err != nil {
+		return nil, res.Err
+	}
+	snap, ok := res.Val.(*jwksSnapshot)
 	if !ok {
 		return nil, errors.New("internal: unexpected JWKS result type")
 	}
@@ -134,7 +162,7 @@ func (c *coreClient) fetchJwks(ctx context.Context) (*jose.JSONWebKeySet, error)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, httpErrorFromResponse(response, "failed to fetch JWKS")
 	}
-	return parseJwks(response.Body)
+	return parseJwks(io.LimitReader(response.Body, maxJwksBodyBytes))
 }
 
 // parseJwks decodes a JWKS document key by key and keeps only RSA public keys
@@ -183,8 +211,9 @@ func usableSigningKey(key jose.JSONWebKey) bool {
 // validateTokenWithRefresh validates token like ValidateToken, using the
 // client's key cache. When the token names a key ID the cache does not hold,
 // the key set is fetched again (subject to the cooldown) before the token is
-// rejected with jose.ErrJWKSKidNotFound. If that fetch fails, the returned
-// error matches both jose.ErrJWKSKidNotFound and the fetch error.
+// rejected with jose.ErrJWKSKidNotFound. If that fetch fails, or ctx is done
+// while waiting for it, the returned error matches both
+// jose.ErrJWKSKidNotFound and the fetch error (or ctx.Err()).
 func validateTokenWithRefresh[T any](ctx context.Context, token string, c *coreClient) (*T, error) {
 	if token == "" {
 		// Join ErrTokenRequired with ErrTokenValidationFailed so callers can rely on either

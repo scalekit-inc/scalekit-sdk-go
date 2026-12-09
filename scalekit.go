@@ -51,9 +51,37 @@ type Scalekit interface {
 	M2M() M2MService
 	Resources() ResourceService
 	GetAuthorizationUrl(redirectUri string, options AuthorizationUrlOptions) (*url.URL, error)
+	// AuthenticateWithCode exchanges an authorization code for tokens and
+	// validates the returned ID token, whose claims are returned in User.
+	//
+	// Signing keys are cached for 10 minutes and fetched again when a token names
+	// a key ID the cache does not hold (at most once every 30 seconds), so tokens
+	// signed with a rotated key validate without a restart. A token whose key ID
+	// is still unknown fails with an error matching jose.ErrJWKSKidNotFound.
 	AuthenticateWithCode(ctx context.Context, code string, redirectUri string, options AuthenticationOptions) (*AuthenticationResponse, error)
+	// GetIdpInitiatedLoginClaims validates an IdP-initiated login token and
+	// returns its claims.
+	//
+	// Signing keys are cached for 10 minutes and fetched again when a token names
+	// a key ID the cache does not hold (at most once every 30 seconds), so tokens
+	// signed with a rotated key validate without a restart. A token whose key ID
+	// is still unknown fails with an error matching jose.ErrJWKSKidNotFound.
 	GetIdpInitiatedLoginClaims(ctx context.Context, idpInitiateLoginToken string) (*IdpInitiatedLoginClaims, error)
+	// ValidateAccessToken reports whether accessToken has a valid signature and
+	// has not expired; on failure it returns false and the reason.
+	//
+	// Signing keys are cached for 10 minutes and fetched again when a token names
+	// a key ID the cache does not hold (at most once every 30 seconds), so tokens
+	// signed with a rotated key validate without a restart. A token whose key ID
+	// is still unknown fails with an error matching jose.ErrJWKSKidNotFound.
 	ValidateAccessToken(ctx context.Context, accessToken string) (bool, error)
+	// ValidateTokenWithOptions validates a signed JWT (access token or ID token)
+	// and the optional checks in options (audience, issuer, scopes).
+	//
+	// Signing keys are cached for 10 minutes and fetched again when a token names
+	// a key ID the cache does not hold (at most once every 30 seconds), so tokens
+	// signed with a rotated key validate without a restart. A token whose key ID
+	// is still unknown fails with an error matching jose.ErrJWKSKidNotFound.
 	ValidateTokenWithOptions(ctx context.Context, token string, options *ValidateTokenOptions) (bool, error)
 	VerifyWebhookPayload(secret string, headers map[string]string, payload []byte) (bool, error)
 	VerifyInterceptorPayload(secret string, headers map[string]string, payload []byte) (bool, error)
@@ -63,8 +91,21 @@ type Scalekit interface {
 	GetClientAccessToken(ctx context.Context) (string, error)
 	// ValidateToken validates the token signature and expiry, then returns all
 	// claims as a Claims map (map[string]interface{}). For strongly-typed claim
-	// structs use the package-level generic ValidateToken[T] function directly.
+	// structs use the package-level generic ValidateToken[T] function directly;
+	// it uses the key function you pass and does not fetch keys again when they
+	// rotate.
+	//
+	// Signing keys are cached for 10 minutes and fetched again when a token names
+	// a key ID the cache does not hold (at most once every 30 seconds), so tokens
+	// signed with a rotated key validate without a restart. A token whose key ID
+	// is still unknown fails with an error matching jose.ErrJWKSKidNotFound.
 	ValidateToken(ctx context.Context, token string) (Claims, error)
+	// GetAccessTokenClaims validates accessToken and returns its claims.
+	//
+	// Signing keys are cached for 10 minutes and fetched again when a token names
+	// a key ID the cache does not hold (at most once every 30 seconds), so tokens
+	// signed with a rotated key validate without a restart. A token whose key ID
+	// is still unknown fails with an error matching jose.ErrJWKSKidNotFound.
 	GetAccessTokenClaims(ctx context.Context, accessToken string) (*AccessTokenClaims, error)
 	GeneratePKCEConfiguration(options PKCEOptions) (*PKCEConfiguration, error)
 	WithSecret(clientSecret string) Scalekit

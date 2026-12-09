@@ -48,11 +48,13 @@ type coreClient struct {
 	authGroup   singleflight.Group
 
 	// jwksGroup collapses concurrent key-set fetches into one request; jwks
-	// holds the cached key set and lastJwksAttempt the start time (unix
-	// nanoseconds) of the last fetch, used for the refetch cooldown.
+	// holds the cached key set, lastJwksAttempt the start time of the last
+	// fetch (for the refetch cooldown) and jwksRefreshing whether a caller is
+	// running the scheduled refresh.
 	jwksGroup       singleflight.Group
 	jwks            atomic.Pointer[jwksSnapshot]
-	lastJwksAttempt atomic.Int64
+	lastJwksAttempt atomic.Pointer[time.Time]
+	jwksRefreshing  atomic.Bool
 	// clock returns the current time; nil means time.Now. Tests replace it.
 	clock func() time.Time
 
@@ -179,9 +181,10 @@ func (c *coreClient) authenticate(ctx context.Context, requestData url.Values) (
 }
 
 // GetJwks returns a copy of the environment's signing key set. The set is
-// cached for 10 minutes; after that the next call fetches it again. If that
-// fetch fails, the cached set keeps being returned and the fetch is retried
-// after a 30-second cooldown. Only with no cached set is a fetch error returned.
+// cached for 10 minutes; after that the next call fetches it again while
+// concurrent calls get the cached set. If that fetch fails, or yields no usable
+// key, the cached set keeps being returned and the fetch is retried after a
+// 30-second cooldown. Only with no cached set is a fetch error returned.
 func (c *coreClient) GetJwks(ctx context.Context) (*jose.JSONWebKeySet, error) {
 	snap, err := c.currentJwks(ctx)
 	if err != nil {

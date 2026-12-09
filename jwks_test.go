@@ -104,19 +104,32 @@ type jwksServer struct {
 	keys    []any
 	status  int
 	hits    atomic.Int32
+	hitCh   chan struct{}
 	delay   time.Duration
 	rawBody string
+	idToken string
 }
 
 func newJwksServer(t *testing.T, keys ...any) *jwksServer {
 	t.Helper()
-	s := &jwksServer{keys: keys, status: http.StatusOK}
+	s := &jwksServer{keys: keys, status: http.StatusOK, hitCh: make(chan struct{}, 1024)}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+tokenEndpoint {
+			s.mu.Lock()
+			idToken := s.idToken
+			s.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"id_token": idToken, "access_token": "at", "expires_in": 3600})
+			return
+		}
 		if r.URL.Path != "/"+jwksEndpoint {
 			http.NotFound(w, r)
 			return
 		}
 		s.hits.Add(1)
+		select {
+		case s.hitCh <- struct{}{}:
+		default:
+		}
 		s.mu.Lock()
 		keys, status, delay, raw := s.keys, s.status, s.delay, s.rawBody
 		s.mu.Unlock()
@@ -155,6 +168,22 @@ func (s *jwksServer) setDelay(d time.Duration) {
 	s.delay = d
 }
 
+func (s *jwksServer) setIDToken(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.idToken = token
+}
+
+// waitForHit blocks until the server has received a JWKS request.
+func (s *jwksServer) waitForHit(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.hitCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a JWKS request")
+	}
+}
+
 func (s *jwksServer) setRawBody(body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -170,7 +199,11 @@ func newTestCoreClient(t *testing.T, srv *jwksServer) (*coreClient, *fakeClock) 
 }
 
 func validate(c *coreClient, token string) error {
-	_, err := validateTokenWithRefresh[Claims](context.Background(), token, c)
+	return validateCtx(context.Background(), c, token)
+}
+
+func validateCtx(ctx context.Context, c *coreClient, token string) error {
+	_, err := validateTokenWithRefresh[Claims](ctx, token, c)
 	return err
 }
 
@@ -491,4 +524,195 @@ func TestPackageValidateTokenDoesNotRefetch(t *testing.T) {
 	claims, err := ValidateToken[Claims](context.Background(), k1.sign(t, jose.RS256), jwksFn)
 	require.NoError(t, err)
 	assert.Equal(t, "user_1", (*claims)["sub"])
+}
+
+func TestJwksStaleCallersDoNotWaitForScheduledRefresh(t *testing.T) {
+	k1 := newTestSigningKey(t, 0, "key_1")
+	srv := newJwksServer(t, k1.publicJWK())
+	c, clock := newTestCoreClient(t, srv)
+	token := k1.sign(t, jose.RS256)
+	require.NoError(t, validate(c, token))
+	srv.waitForHit(t)
+
+	const delay = 500 * time.Millisecond
+	srv.setDelay(delay)
+	clock.Advance(jwksCacheTTL)
+
+	const callers = 20
+	var wg sync.WaitGroup
+	var fast atomic.Int32
+	errs := make([]error, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			errs[i] = validate(c, token)
+			if time.Since(start) < delay/2 {
+				fast.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.EqualValues(t, 2, srv.hits.Load(), "one scheduled refresh for all concurrent callers")
+	assert.GreaterOrEqual(t, fast.Load(), int32(callers-1), "only the caller that starts the refresh waits for it")
+}
+
+func TestJwksForcedRefetchHonoursCallerDeadline(t *testing.T) {
+	k1 := newTestSigningKey(t, 0, "key_1")
+	k2 := newTestSigningKey(t, 1, "key_2")
+	srv := newJwksServer(t, k1.publicJWK())
+	c, clock := newTestCoreClient(t, srv)
+	require.NoError(t, validate(c, k1.sign(t, jose.RS256)))
+	srv.waitForHit(t)
+
+	const delay = 500 * time.Millisecond
+	srv.setKeys(k1.publicJWK(), k2.publicJWK())
+	srv.setDelay(delay)
+	clock.Advance(jwksRefetchCooldown)
+	token := k2.sign(t, jose.RS256)
+
+	patient := make(chan error, 1)
+	go func() { patient <- validate(c, token) }()
+	srv.waitForHit(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := validateCtx(ctx, c, token)
+	assert.Less(t, time.Since(start), delay/2, "a caller with a short deadline stops waiting")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorIs(t, err, jose.ErrJWKSKidNotFound)
+
+	assert.NoError(t, <-patient, "the shared fetch completes for the other callers")
+	assert.EqualValues(t, 2, srv.hits.Load())
+	assert.NoError(t, validate(c, token))
+}
+
+func TestJwksFlightSkipsFetchWhenSetAlreadyReplaced(t *testing.T) {
+	k1 := newTestSigningKey(t, 0, "key_1")
+	srv := newJwksServer(t, k1.publicJWK())
+	c, clock := newTestCoreClient(t, srv)
+	require.NoError(t, validate(c, k1.sign(t, jose.RS256)))
+	first := c.jwks.Load()
+
+	clock.Advance(jwksRefetchCooldown)
+	_ = validate(c, newTestSigningKey(t, 1, "unknown").sign(t, jose.RS256))
+	second := c.jwks.Load()
+	require.NotSame(t, first, second)
+	require.EqualValues(t, 2, srv.hits.Load())
+
+	// A caller that saw the first set reaches the shared fetch after the set
+	// was replaced and the cooldown has passed: it gets the replacement and
+	// makes no request.
+	clock.Advance(jwksRefetchCooldown)
+	got, err := c.fetchJwksShared(context.Background(), first, true)
+	require.NoError(t, err)
+	assert.Same(t, second, got)
+	assert.EqualValues(t, 2, srv.hits.Load())
+}
+
+func TestJwksScheduledRefreshAndForcedRefetchShareOneRequest(t *testing.T) {
+	k1 := newTestSigningKey(t, 0, "key_1")
+	k2 := newTestSigningKey(t, 1, "key_2")
+	srv := newJwksServer(t, k1.publicJWK())
+	c, clock := newTestCoreClient(t, srv)
+	require.NoError(t, validate(c, k1.sign(t, jose.RS256)))
+	srv.waitForHit(t)
+
+	srv.setKeys(k1.publicJWK(), k2.publicJWK())
+	srv.setDelay(300 * time.Millisecond)
+	clock.Advance(jwksCacheTTL)
+
+	scheduled := make(chan error, 1)
+	go func() { scheduled <- validate(c, k1.sign(t, jose.RS256)) }()
+	srv.waitForHit(t)
+
+	assert.NoError(t, validate(c, k2.sign(t, jose.RS256)), "the forced refetch joins the scheduled refresh")
+	assert.NoError(t, <-scheduled)
+	assert.EqualValues(t, 2, srv.hits.Load())
+}
+
+func TestJwksNoUsableKeysKeepsCachedSet(t *testing.T) {
+	k1 := newTestSigningKey(t, 0, "key_1")
+	srv := newJwksServer(t, k1.publicJWK())
+	c, clock := newTestCoreClient(t, srv)
+	token := k1.sign(t, jose.RS256)
+	require.NoError(t, validate(c, token))
+
+	srv.setKeys(map[string]any{"kty": "unknown", "kid": "weird"})
+	clock.Advance(jwksRefetchCooldown)
+	err := validate(c, newTestSigningKey(t, 1, "key_2").sign(t, jose.RS256))
+	assert.ErrorIs(t, err, jose.ErrJWKSKidNotFound)
+	assert.ErrorIs(t, err, ErrJwksEmptyKeySet)
+	assert.EqualValues(t, 2, srv.hits.Load())
+	assert.NoError(t, validate(c, token), "a forced refetch with no usable key keeps the cached set")
+
+	clock.Advance(jwksCacheTTL)
+	assert.NoError(t, validate(c, token), "a scheduled refresh with no usable key keeps the cached set")
+	assert.EqualValues(t, 3, srv.hits.Load())
+}
+
+func TestClientValidationMethodsRefetchRotatedKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(ctx context.Context, s *scalekitClient, srv *jwksServer, token string) error
+	}{
+		{"AuthenticateWithCode", func(ctx context.Context, s *scalekitClient, srv *jwksServer, token string) error {
+			srv.setIDToken(token)
+			_, err := s.AuthenticateWithCode(ctx, "code", "https://app.example.com/callback", AuthenticationOptions{})
+			return err
+		}},
+		{"GetIdpInitiatedLoginClaims", func(ctx context.Context, s *scalekitClient, _ *jwksServer, token string) error {
+			_, err := s.GetIdpInitiatedLoginClaims(ctx, token)
+			return err
+		}},
+		{"GetAccessTokenClaims", func(ctx context.Context, s *scalekitClient, _ *jwksServer, token string) error {
+			_, err := s.GetAccessTokenClaims(ctx, token)
+			return err
+		}},
+		{"ValidateAccessToken", func(ctx context.Context, s *scalekitClient, _ *jwksServer, token string) error {
+			ok, err := s.ValidateAccessToken(ctx, token)
+			if err == nil && !ok {
+				return errors.New("ValidateAccessToken returned false without an error")
+			}
+			return err
+		}},
+		{"ValidateTokenWithOptions", func(ctx context.Context, s *scalekitClient, _ *jwksServer, token string) error {
+			ok, err := s.ValidateTokenWithOptions(ctx, token, nil)
+			if err == nil && !ok {
+				return errors.New("ValidateTokenWithOptions returned false without an error")
+			}
+			return err
+		}},
+		{"ValidateToken", func(ctx context.Context, s *scalekitClient, _ *jwksServer, token string) error {
+			_, err := s.ValidateToken(ctx, token)
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			k1 := newTestSigningKey(t, 0, "key_1")
+			k2 := newTestSigningKey(t, 1, "key_2")
+			srv := newJwksServer(t, k1.publicJWK())
+			core, clock := newTestCoreClient(t, srv)
+			client := newScalekitClient(core)
+
+			require.NoError(t, tt.call(ctx, client, srv, k1.sign(t, jose.RS256)))
+
+			srv.setKeys(k2.publicJWK())
+			clock.Advance(jwksRefetchCooldown)
+			assert.NoError(t, tt.call(ctx, client, srv, k2.sign(t, jose.RS256)), "rotated key validates")
+			assert.EqualValues(t, 2, srv.hits.Load())
+
+			clock.Advance(jwksRefetchCooldown)
+			err := tt.call(ctx, client, srv, newTestSigningKey(t, 2, "unknown").sign(t, jose.RS256))
+			assert.ErrorIs(t, err, jose.ErrJWKSKidNotFound)
+			assert.ErrorIs(t, tt.call(ctx, client, srv, k1.sign(t, jose.RS256)), jose.ErrJWKSKidNotFound, "dropped key is revoked")
+		})
+	}
 }
