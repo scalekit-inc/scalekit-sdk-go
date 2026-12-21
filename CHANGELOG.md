@@ -8,7 +8,7 @@ Sections up to and including 2.9.0 were imported from [GitHub Releases](https://
 
 ## [2.10.0] - 2026-12-21
 
-This release fixes go-jose vulnerabilities in token validation that affect every version from 2.0.0, so upgrade promptly, and build with Go 1.26.12 or later for the related `net/http` fixes. Token validation now accepts only the compact form every JWT uses. `ListUserConsents` can fetch specific consents by ID with `ConsentIds`.
+This release fixes go-jose vulnerabilities in token validation that affect every version from 2.0.0, so upgrade promptly, and build with Go 1.26.12 or later on 1.26, or Go 1.27.5 or later on 1.27, for the related `net/http` fixes. Token validation now accepts only the compact form every JWT uses. `ListUserConsents` can fetch specific consents by ID with `ConsentIds`.
 
 ### Added
 
@@ -36,7 +36,7 @@ This release fixes go-jose vulnerabilities in token validation that affect every
 
   - **Affected versions:** `>= 2.0.0, < 2.10.0`
   - **Patched versions:** `2.10.0`
-  - **Action:** upgrade promptly. If you can't upgrade yet, run `go get github.com/go-jose/go-jose/v4@v4.1.9` in your module. Also build with Go 1.26.12 or later, which fixes `net/http` vulnerabilities GO-2026-7052, GO-2026-7051, GO-2026-7049 and GO-2026-6859; your application uses the Go toolchain you build it with. The minimum Go version (1.25) is unchanged.
+  - **Action:** upgrade promptly. If you can't upgrade yet, run `go get github.com/go-jose/go-jose/v4@v4.1.9` in your module. Also build with Go 1.26.12 or later on 1.26, or Go 1.27.5 or later on 1.27, which fixes `net/http` vulnerabilities GO-2026-7052, GO-2026-7051, GO-2026-7049 and GO-2026-6859; your application uses the Go toolchain you build it with. The minimum Go version (1.25) is unchanged.
 
 ## [2.9.0] - 2026-10-05
 
