@@ -6,6 +6,38 @@ All notable changes to this SDK are documented in this file. The format follows
 
 Sections up to and including 2.9.0 were imported from [GitHub Releases](https://github.com/scalekit-inc/scalekit-sdk-go/releases). Their wording is kept, with small corrections.
 
+## [2.10.0] - 2026-12-21
+
+This release fixes go-jose vulnerabilities in token validation that affect every version from 2.0.0, so upgrade promptly, and build with Go 1.26.12 or later on 1.26, or Go 1.27.5 or later on 1.27, for the related `net/http` fixes. Token validation now accepts only the compact form every JWT uses. `ListUserConsents` can fetch specific consents by ID with `ConsentIds`.
+
+### Added
+
+- `scalekitClient.Resources().ListUserConsents(ctx, resourceId, options)` accepts `ConsentIds` on `ListUserConsentsOptions` to fetch specific consents by ID, for example to find the `ClientId` you need to revoke a consent you already hold the ID of. `ConsentIds` takes up to 25 distinct IDs in the `usrcnst_<positive integer>` format and takes precedence over `UserIds` and `Search`; IDs that do not exist or belong to another resource are omitted from the result. An older server ignores `ConsentIds`, so confirm each returned `Id` is one you asked for before revoking. Existing calls are unchanged. [Reference](https://github.com/scalekit-inc/scalekit-sdk-go/blob/main/REFERENCE.md)
+
+  ```go
+  response, err := scalekitClient.Resources().ListUserConsents(ctx, "res_123456", scalekit.ListUserConsentsOptions{
+  	ConsentIds: []string{"usrcnst_145478546020631313", "usrcnst_143610996831814379"},
+  })
+  if err != nil {
+  	return err
+  }
+  for _, consent := range response.GetConsents() {
+  	fmt.Println(consent.GetId(), consent.GetClientId())
+  }
+  ```
+
+### Changed
+
+- `ValidateToken`, `ValidateAccessToken` and the methods built on them now accept only the compact `header.payload.signature` form that every JWT uses, and return an error for a token in JWS JSON serialization, which is not a JWT. Leading, trailing and embedded whitespace in a token is still ignored.
+
+### Security
+
+- Token validation (`ValidateToken`, `ValidateAccessToken` and the methods built on them) depended on `github.com/go-jose/go-jose/v4` v4.1.4, where a crafted token or JWKS could panic or exhaust CPU: [GHSA-mgcc-cww5-fp2q](https://github.com/advisories/GHSA-mgcc-cww5-fp2q) (denial of service parsing JWKs with RSA keys), [GHSA-vvm8-gf78-28g4](https://github.com/advisories/GHSA-vvm8-gf78-28g4) (panics in JSON parsing) and [GHSA-4w3g-jfj2-cw2q](https://github.com/advisories/GHSA-4w3g-jfj2-cw2q) (panic during CBC-HMAC processing). The SDK now requires go-jose v4.1.9.
+
+  - **Affected versions:** `>= 2.0.0, < 2.10.0`
+  - **Patched versions:** `2.10.0`
+  - **Action:** upgrade promptly. If you can't upgrade yet, run `go get github.com/go-jose/go-jose/v4@v4.1.9` in your module. Also build with Go 1.26.12 or later on 1.26, or Go 1.27.5 or later on 1.27, which fixes `net/http` vulnerabilities GO-2026-7052, GO-2026-7051, GO-2026-7049 and GO-2026-6859; your application uses the Go toolchain you build it with. The minimum Go version (1.25) is unchanged.
+
 ## [2.9.0] - 2026-10-05
 
 ### Changes
@@ -480,6 +512,7 @@ Generate proto files to support given_name and family_name in user object  in ht
 
 - First Release of the official Scalekit Golang SDK
 
+[2.10.0]: https://github.com/scalekit-inc/scalekit-sdk-go/compare/v2.9.0...v2.10.0
 [2.9.0]: https://github.com/scalekit-inc/scalekit-sdk-go/releases/tag/v2.9.0
 [2.8.0]: https://github.com/scalekit-inc/scalekit-sdk-go/releases/tag/v2.8.0
 [2.7.0]: https://github.com/scalekit-inc/scalekit-sdk-go/releases/tag/v2.7.0
