@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/go-jose/go-jose/v4"
 )
@@ -632,7 +633,16 @@ func ValidateToken[T interface{}](ctx context.Context, token string, jwksFn func
 	if err != nil {
 		return nil, err
 	}
-	jws, err := jose.ParseSigned(token, []jose.SignatureAlgorithm{jose.RS256})
+	// A JWT is always in JWS compact serialization (RFC 7519), so parse only that
+	// form. Whitespace is removed first, as the deprecated jose.ParseSigned did,
+	// so a token with a stray newline or space still validates.
+	compactToken := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, token)
+	jws, err := jose.ParseSignedCompact(compactToken, []jose.SignatureAlgorithm{jose.RS256})
 	if err != nil {
 		return nil, err
 	}
