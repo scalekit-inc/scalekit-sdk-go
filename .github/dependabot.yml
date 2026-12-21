@@ -8,3 +8,10 @@ updates:
       timezone: "Asia/Kolkata"
     reviewers:
       - "dhawani"
+  # Keeps the SHA-pinned actions in .github/workflows up to date.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      time: "06:00"
+      timezone: "Asia/Kolkata"
