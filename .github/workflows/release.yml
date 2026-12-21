@@ -22,13 +22,13 @@ jobs:
       VERSION: ${{ inputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: "go.mod"
 
@@ -138,7 +138,7 @@ jobs:
       VERSION: ${{ inputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -148,9 +148,20 @@ jobs:
           git tag "v$VERSION"
           git push origin "v$VERSION"
 
+      # Uses the gh CLI preinstalled on the runner instead of a third-party
+      # action: no outside code runs in this job, which holds contents: write.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ inputs.version }}
-          generate_release_notes: true
-          prerelease: ${{ contains(inputs.version, '-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          PRERELEASE=()
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE=(--prerelease)
+          fi
+          # --verify-tag: fail instead of creating a tag if the pushed tag is missing.
+          gh release create "v$VERSION" \
+            --verify-tag \
+            --title "v$VERSION" \
+            --generate-notes \
+            "${PRERELEASE[@]}"
